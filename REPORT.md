@@ -8,104 +8,110 @@
 **Tableau dashboard:**  
 https://public.tableau.com/app/profile/feeza.winnie/viz/WHO_Mort_FEEZA_WINNIE/Dashboard3
 
-> Before converting this file to PDF, drop in your screenshots where marked below.
-
 ---
 
 ## 1. Why I chose this indicator
 
-I picked **`MORT_200` (Deaths per 1 000 live births)** because it’s easy to understand and good for charts. If the number is higher, child survival is worse. That makes maps, trends, and region comparisons feel meaningful right away.
+I went with **`MORT_200` (Deaths per 1 000 live births)** because it’s straightforward. Higher numbers basically mean worse child survival, so the charts are easy to explain.
 
-Also, we already used life expectancy in class, and the assignment says not to reuse the same indicator. So mortality felt like a solid different choice.
+Also, in class we already did life expectancy, and the assignment says we shouldn’t use the same indicator. Mortality felt like a clear different option.
 
-The WHO API for this indicator is huge. To keep things manageable I narrowed it down to:
+The WHO API for this one is huge though. To keep things under control I narrowed it to:
 
 - countries only (`SpatialDimType = COUNTRY`)
 - under-5 age group (`AGEGROUP_YEARS0-4`)
-- cause codes kept in `Dim2` when available
+- cause codes from `Dim2` when they’re there
 
-That slice gives me about **48,888** rows.
+That gave me around **48,888** rows, which was enough for the pipeline and Tableau without making the project crazy big.
 
-API endpoint I used:  
-`https://ghoapi.azureedge.net/api/MORT_200`
+API I used: `https://ghoapi.azureedge.net/api/MORT_200`
 
 ---
 
 ## 2. Transform and validation decisions
 
-### Cleaning / transform
+### What I cleaned
 
-A few choices I made while cleaning:
+While transforming the data I made a few choices:
 
-- **Countries only.** WHO also returns regional and global totals. If I left those in, the charts started mixing countries with big aggregates, which looked wrong.
-- **Under-5 only.** There are other age groups in the raw data. I stuck to one clear group so the story stayed consistent.
-- **Renamed columns.** Names like `SpatialDim` and `TimeDim` are fine for an API, but `country_code` and `year` are much easier in Tableau.
-- **Removed duplicate ids.** Same `record_id` shouldn’t appear twice in the cleaned table.
-- **Kept a raw table.** I store the original JSON separately, so if cleaning goes wrong later I still have the untouched data.
+- **I only kept countries.** WHO also sends regional stuff and global totals. If I left those in, the map and bars started looking weird because big aggregates were mixed with normal countries.
+- **I stuck to under-5.** There are other age groups in the raw data. Keeping one group made the story cleaner.
+- **I renamed columns.** Things like `SpatialDim` and `TimeDim` are fine for an API, but `country_code` and `year` are way easier when you’re in Tableau.
+- **I removed duplicate ids.** Same `record_id` shouldn’t show up twice.
+- **I kept a raw table.** Just in case cleaning goes wrong later, I still have the original JSON.
 
-Final cleaned columns:
+Cleaned columns ended up as:
 
 `record_id`, `country_code`, `region`, `year`, `age_group`, `cause_code`, `value`, `extracted_at`
 
-### Validation
+### Validation checks
 
-Before loading into the cleaned table, my script checks the data itself (not only trusting Postgres constraints):
+Before loading into the cleaned table, I check the data in Python instead of just hoping the database catches everything.
 
-1. Missing important values (`country_code`, `year`, `value`) → drop
-2. `value` that isn’t numeric → drop
-3. `value` outside 0 to 1000 → drop
+1. Missing important fields (`country_code`, `year`, `value`) → drop
+2. Non-numeric `value` → drop
+3. `value` outside 0–1000 → drop
 
-I used 0–1000 because the unit is deaths per 1 000 live births. Anything outside that range looked suspicious for this table.
+I picked 0–1000 because the unit is deaths per 1 000 live births. Anything outside that range felt off for this table.
 
-Valid rows get loaded. Problem rows are counted and written to the logs as warnings.
+Good rows get loaded. Bad ones get counted and show up in the logs as warnings.
 
 ---
 
 ## 3. Edge cases I handled
 
-A few things that can go wrong, and what I did about them:
+A few situations I tried to cover:
 
-- **API is slow or down.** I retry 3 times and wait 1s, then 2s, then 4s. If it still fails, the script stops with a clear error instead of crashing silently.
-- **API returns nothing.** I log a warning and exit. No point pretending a load happened.
-- **Weird location codes.** Things like global/regional codes get filtered out so Tableau only sees countries.
-- **Database won’t connect.** The error is logged and the pipeline stops.
-- **Running the script twice.** Cleaned rows upsert on `record_id`, so I don’t end up with accidental duplicates.
-- **Crash after download.** The raw response is saved in `data/raw/mort_200.json`, so I can continue without downloading everything again.
+- **API is down / times out.** I retry 3 times (wait 1s, then 2s, then 4s). If it still fails, the script stops with a clear error.
+- **API returns zero rows.** I log a warning and exit. No fake successful load.
+- **Codes that aren’t real countries.** WHO includes regional aggregates like AFR / EUR and global totals. I exclude those on purpose and only keep real country rows, otherwise Tableau gets misleading.
+- **Database connection fails.** Connection/load errors are logged as ERROR and the pipeline stops.
+- **Running the script again.** Cleaned rows upsert on `record_id`, so I don’t just duplicate everything.
+- **Crash after extract.** Raw data is saved to `data/raw/mort_200.json`, so I can continue without downloading all over again.
 
 ---
 
 ## 4. Testing and debugging
 
-I wrote automated tests with `pytest`. The assignment specifically asked for real tests, not only manual checks.
+I wrote automated tests with `pytest`. The assignment said manual notes alone are not enough, so I made real test cases.
 
-Examples of what I tested:
+Examples:
 
 - missing value gets dropped
 - out-of-range value gets flagged
-- a normal row passes cleanly
-- regional/global rows get removed during transform
-- if the cache file exists, the API is not called again
-- incremental mode still calls the API when asking for newer years
-
-Run:
+- normal row passes unchanged
+- regional/global rows get filtered out
+- if the cache exists, it doesn’t call the API again
+- incremental mode still asks for newer years when needed
 
 ```bash
 pytest -q
 ```
 
-Result on my machine: **13 passed**.
+On my machine this gave **13 passed**.
 
-### How I debugged while building
+### How I debugged it while building
 
-I basically checked one stage at a time:
+I mostly checked one stage at a time:
 
-1. Extract — did rows come back? did the cache file get created?
-2. Transform — did country/under-5 filtering leave a sensible count?
-3. Validate — how many rows passed vs got flagged?
-4. Load — did Postgres receive the rows? what is `MAX(year)`?
-5. Tableau — do the charts match what I see in the table?
+1. Extract — did I get rows? did the cache file appear?
+2. Transform — after filtering, does the count still make sense?
+3. Validate — how many passed vs got flagged?
+4. Load — are the rows actually in Postgres? what’s `MAX(year)`?
+5. Tableau — do the charts match the table?
 
-If something looked off later, I’d start with the row counts, then validation warnings, then the database, then Tableau filters.
+If something looked wrong later, I’d start with row counts, then validation warnings, then the database, then Tableau filters.
+
+### Screenshot: pipeline + tests
+
+This is me running the pipeline and then the tests. You can see:
+
+- schema getting applied
+- incremental mode checking years after 2017
+- cache with 48,888 rows
+- pytest finishing with 13 passed
+
+![Terminal showing pipeline run and pytest](screenshots/01_terminal_pipeline_and_tests.png)
 
 ---
 
@@ -113,91 +119,137 @@ If something looked off later, I’d start with the row counts, then validation 
 
 ### Resume
 
-After extract, I save the raw data locally:
+After extract I save the raw response here:
 
 `data/raw/mort_200.json`
 
-So if the script stops before loading, I can run it again and continue from the file instead of hitting the API from scratch.
+So if the script dies after downloading but before loading, I can rerun it and keep going from the file.
 
 ### Incremental
 
-If cleaned data is already in Postgres, I check the latest year:
+If data is already in Postgres, I check the newest year:
 
 ```sql
 SELECT MAX(year) FROM cleaned_mort_200
 ```
 
-Then I only ask WHO for years after that (`TimeDim gt max_year`).
+Then I only pull years after that from WHO.
 
-### Honest limitation
+In my re-run screenshot, it checked after 2017 and found 0 new rows, which makes sense because the data was already loaded.
 
-This is a simple approach. It works well if WHO mostly adds newer years. If they go back and change older numbers, my incremental run might miss that unless I force a full refresh with `--force-extract`.
+### Limitation
 
----
-
-## 6. Screenshots of the pipeline running
-
-**Insert Screenshot A here:** terminal showing `python -m src.pipeline`  
-(schema applied / cache used / validation / load messages)
-
-**Insert Screenshot B here:** terminal showing `pytest -q` with tests passed
-
-What I saw when running it:
-
-- first full load: around **48,888** cleaned rows
-- later re-run: incremental check after year **2017**, **0** new rows, clean exit
-- tests: **13 passed**
+This is a simple method. It’s fine if WHO mostly adds newer years. If they go back and change older values, I might miss that unless I force a full refresh with `--force-extract`.
 
 ---
 
-## 7. Tableau visualizations
+## 6. Logging
+
+I used Python’s `logging` module instead of `print()`.
+
+The logs have timestamps and levels like:
+
+- INFO for normal progress (rows fetched, schema applied, rows loaded)
+- WARNING for things like validation issues or “nothing new to load”
+- ERROR when the API fails after retries or the database connection breaks
+
+That’s more useful later when you’re not watching the run live.
+
+---
+
+## 7. Secrets management
+
+I didn’t hardcode the database password in the code.
+
+It’s in a `.env` file and read with `python-dotenv`.
+
+My `.gitignore` blocks `.env`, `venv/`, `__pycache__/`, and `data/` so I don’t accidentally push passwords or huge cache files.
+
+---
+
+## 8. Proof the data is in PostgreSQL
+
+After the pipeline ran, I checked the database in pgAdmin.
+
+### Row counts (raw vs cleaned)
+
+Both tables have **48,888** rows, so the cleaned load matches what I extracted for this slice.
+
+![SQL row counts for raw and cleaned tables](screenshots/06_sql_row_counts.png)
+
+### Sample cleaned rows
+
+This shows the cleaned columns looking the way I expected: country codes, regions, year, under-5 age group, cause codes, and values.
+
+![Sample rows from cleaned_mort_200](screenshots/07_sql_sample_rows.png)
+
+### Region summary
+
+I also grouped by region to double-check the data before Tableau. Africa has the highest average value here.
+
+![Average value by region in SQL](screenshots/08_sql_region_summary.png)
+
+---
+
+## 9. Tableau visualizations
 
 Dashboard link:  
 https://public.tableau.com/app/profile/feeza.winnie/viz/WHO_Mort_FEEZA_WINNIE/Dashboard3
 
-My dashboard has at least three views:
+I made three different charts and put them into one dashboard:
 
 1. Mortality by region (bar chart)
 2. Mortality map
-3. Mortality by year (trend line)
+3. Mortality by year (trend)
 
-There’s also interactive filtering so you can explore the data instead of only looking at a static picture.
+Locally I used the Postgres view `v_mort_200_tableau`.  
+For Tableau Public I had to publish from cleaned/exported data, because Public can’t connect to my local database.
 
-**Insert Screenshot C here:** full dashboard  
-**Insert Screenshot D here:** map  
-**Insert Screenshot E here:** trend/bar charts (include the filter if possible)
+### Full dashboard
 
-Quick note on publishing: locally I used Postgres (`v_mort_200_tableau`). For Tableau Public I published from extracted/exported cleaned data, because Public can’t connect to my laptop’s database.
+![WHO mortality dashboard](screenshots/02_tableau_dashboard.png)
+
+### Chart 1 — by region
+
+![Mortality by region](screenshots/03_mortality_by_region.png)
+
+### Chart 2 — map
+
+![Mortality map](screenshots/04_mortality_map.png)
+
+### Chart 3 — by year
+
+![Mortality by year](screenshots/05_mortality_by_year.png)
 
 ---
 
-## 8. Data dictionary
+## 10. Data dictionary
 
-| Column | What it means | Source |
+| Column | What it means | Where it came from |
 | --- | --- | --- |
-| `record_id` | Unique id for the observation | WHO `Id` |
+| `record_id` | Unique id for the row | WHO `Id` |
 | `country_code` | Country code | WHO `SpatialDim` |
 | `region` | Parent region name | WHO `ParentLocation` |
 | `year` | Year | WHO `TimeDim` |
-| `age_group` | Age group (under-5 in this project) | WHO `Dim1` |
+| `age_group` | Age group (under-5 here) | WHO `Dim1` |
 | `cause_code` | Cause code | WHO `Dim2` |
 | `value` | Deaths per 1 000 live births | WHO `NumericValue` |
-| `extracted_at` | When my pipeline prepared the row | generated |
+| `extracted_at` | When my pipeline processed it | generated by me |
 
-Raw safety table: `raw_mort_200`  
-Tableau-friendly view: `v_mort_200_tableau`
+Raw table: `raw_mort_200`  
+Tableau view: `v_mort_200_tableau`
 
 ---
 
-## 9. What I would improve with more time
+## 11. What I would improve with more time
 
-If I had longer, I’d try to:
+If I had more time I’d probably:
 
-1. Replace cause/age codes with normal readable labels  
-2. Keep rejected rows in a database table for review  
-3. Handle big downloads in smaller chunks so memory use stays lower  
-4. Make the indicator configurable from the command line  
-5. Use Docker so setup is easier for someone else  
-6. Schedule the incremental update and get alerted when something fails  
+1. turn cause/age codes into normal readable names  
+2. save rejected rows into a table instead of only logging them  
+3. handle big downloads in smaller chunks  
+4. let the indicator be chosen from the command line  
+5. use Docker so setup is easier  
+6. schedule the incremental update and get notified when something fails  
 
-Overall I’m happy with the pipeline as a complete school project, but there’s clearly room to make it closer to a production setup.
+For now I’m happy that the full flow works end to end: API → Python → Postgres → Tableau.
